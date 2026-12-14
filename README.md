@@ -1,4 +1,4 @@
-# Multi-Omics Application
+# Modality-Weighted-Neural-Spectral-Clustering-for-Single-Cell-Multi-Omics
 
 The original model definition and training routine are preserved. The package includes data loading, configuration, loss functions, clustering evaluation, logging, and checkpoint support.
 
