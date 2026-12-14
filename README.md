@@ -1,4 +1,4 @@
-# Modality-Weighted-Neural-Spectral-Clustering-for-Single-Cell-Multi-Omics
+# Multi-View Clustering of Single-Cell Multi-Omics via Modality-Weighted Neural Spectral Learning
 
 The original model definition and training routine are preserved. The package includes data loading, configuration, loss functions, clustering evaluation, logging, and checkpoint support.
 
