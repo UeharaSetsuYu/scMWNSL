@@ -15,7 +15,7 @@ from torch.utils.data import DataLoader
 
 from .data import DataBundle
 from .losses import reconstruction_loss
-from .metrics import clustering_scores
+from .metrics import clustering_scores, format_scores
 from .my_model import FusionBackbone
 from .utils import plot_history, write_json
 
@@ -79,7 +79,7 @@ def evaluate(
         n_init=int(getattr(config, "kmeans_n_init", 20)),
         random_state=seed,
     ).fit_predict(embeddings)
-    return clustering_scores(labels, predicted), embeddings, labels, predicted
+    return clustering_scores(labels, predicted, embeddings), embeddings, labels, predicted
 
 
 def _checkpoint(
@@ -965,8 +965,7 @@ def fit_my(
             evaluation_model.eval()
             codes = evaluation_model.spectral_codes(spectral_data[0])
             evaluation_model.spectral_whitener.copy_(_whitener(codes))
-        from sklearn.metrics import adjusted_rand_score, accuracy_score, normalized_mutual_info_score
-        from scipy.optimize import linear_sum_assignment
+        from sklearn.metrics import adjusted_rand_score
 
         evaluation_model.eval()
         embedding_batches: list[np.ndarray] = []
@@ -1010,28 +1009,7 @@ def fit_my(
             n_init=n_init,
             random_state=seed,
         ).fit_predict(embeddings)
-        true_labels, true_indices = np.unique(labels, return_inverse=True)
-        predicted_labels, predicted_indices = np.unique(
-            predicted, return_inverse=True
-        )
-        contingency = np.zeros(
-            (len(true_labels), len(predicted_labels)), dtype=np.int64
-        )
-        np.add.at(contingency, (true_indices, predicted_indices), 1)
-        row_indices, column_indices = linear_sum_assignment(-contingency)
-        label_mapping = {
-            predicted_labels[column]: true_labels[row]
-            for row, column in zip(row_indices, column_indices)
-        }
-        fallback_label = true_labels[0]
-        aligned = np.asarray(
-            [label_mapping.get(label, fallback_label) for label in predicted]
-        )
-        scores = {
-            "nmi": float(normalized_mutual_info_score(labels, predicted)),
-            "ari": float(adjusted_rand_score(labels, predicted)),
-            "acc": float(accuracy_score(labels, aligned)),
-        }
+        scores = clustering_scores(labels, predicted, embeddings)
 
         stability_scores: list[float] = []
         for perturbation_index, batches in enumerate(perturbed_batches):
@@ -1262,7 +1240,7 @@ def fit_my(
         LOGGER.info(
             "Epoch %d/%d | loss=%.4f (%s) | lr=%.2e grl=%.3f "
             "proto=%.2f late=%.2f mknn_w=%.3f cycle_w=%.3f "
-            "stability=%.4f | NMI=%.4f ARI=%.4f ACC=%.4f",
+            "stability=%.4f | %s",
             epoch,
             total_epochs,
             average_loss,
@@ -1274,9 +1252,7 @@ def fit_my(
             scheduled_mknn_weight,
             scheduled_cycle_weight,
             stability,
-            scores["nmi"],
-            scores["ari"],
-            scores["acc"],
+            format_scores(scores),
         )
 
         if bool(config.save_model) and is_new_best_stability:

@@ -78,6 +78,7 @@ class DataBundle:
     n_classes: int
     labels: np.ndarray
     modality_types: tuple[str, str] | None = None
+    feature_names: tuple[np.ndarray, np.ndarray] | None = None
 
 
 def _as_pair(value: Any, name: str) -> tuple[Any, Any]:
@@ -220,6 +221,8 @@ def load_multiomics(config: Any) -> DataBundle:
         if missing:
             raise KeyError(f"Missing HDF5 dataset(s) {missing}; available keys: {list(handle.keys())}")
         labels = np.asarray(handle[label_key]).reshape(-1)
+        names = tuple(handle[key].asstr()[:].reshape(-1) if key in handle and
+                      h5py.check_string_dtype(handle[key].dtype) else None for key in ("Genes", "ADT"))
         max_samples = getattr(config, "max_samples", None)
         if max_samples is not None and int(max_samples) < len(labels):
             if int(max_samples) <= 0:
@@ -240,15 +243,24 @@ def load_multiomics(config: Any) -> DataBundle:
 
     LOGGER.info("Loaded multi-omics data: view1=%s, view2=%s", x1.shape, x2.shape)
 
-    if getattr(config, "filter1", True):
-        x1 = x1[:, select_features_by_dropout(x1, int(config.f1))]
-    if getattr(config, "filter2", False):
-        x2 = x2[:, select_features_by_dropout(x2, int(config.f2))]
+    features = []
+    for idx, matrix in enumerate((x1, x2)):
+        field = names[idx]
+        if field is None or len(field) != matrix.shape[1]:
+            field = np.arange(matrix.shape[1]).astype(str)
+        if getattr(config, f"filter{idx+1}", idx == 0):
+            selected = select_features_by_dropout(matrix, int(getattr(config, f"f{idx+1}")))
+            matrix, field = matrix[:, selected], field[selected]
+        features.append((matrix, field))
 
     # Match the original Scanpy QC behavior: remove empty features in each view,
     # then retain only cells that are non-empty in both views.
-    x1 = x1[:, x1.sum(axis=0) > 0]
-    x2 = x2[:, x2.sum(axis=0) > 0]
+    filtered = []
+    for matrix, field in features:
+        nonempty = matrix.sum(axis=0) > 0
+        filtered.append((matrix[:, nonempty], field[nonempty]))
+    (x1, genes), (x2, proteins) = filtered
+    del features, filtered, matrix
     common_cells = (x1.sum(axis=1) > 0) & (x2.sum(axis=1) > 0)
     x1, x2, labels = x1[common_cells], x2[common_cells], labels[common_cells]
     if len(labels) == 0:
@@ -270,6 +282,7 @@ def load_multiomics(config: Any) -> DataBundle:
         input_dims=(normalized1.shape[1], normalized2.shape[1]),
         n_classes=len(np.unique(labels)),
         labels=labels,
+        feature_names=(genes, proteins),
         modality_types=data_types,
     )
 

@@ -15,6 +15,8 @@ import matplotlib.pyplot as plt
 import numpy as np
 import torch
 
+from .metrics import METRIC_LABELS
+
 
 def configure_logging(
     output_dir: Path, verbose: bool = False, append: bool = False
@@ -68,6 +70,8 @@ def resolve_device(specification: str) -> torch.device:
 
 
 def _json_value(value: Any) -> Any:
+    if isinstance(value, float) and not np.isfinite(value):
+        return None
     if isinstance(value, Path):
         return str(value)
     if isinstance(value, torch.device):
@@ -92,11 +96,14 @@ def plot_history(history: list[dict[str, float]], output_path: Path) -> None:
     epochs = [item["epoch"] for item in history]
     figure, performance_axis = plt.subplots(figsize=(7, 5))
     loss_axis = performance_axis.twinx()
-    colors = {"nmi": "#00B050", "ari": "#FFB400", "acc": "#00AEEF", "loss": "#FF3333"}
+    colors = {
+        "nmi": "#00B050", "ari": "#FFB400", "acc": "#00AEEF", "loss": "#FF3333",
+        "cell_type_asw": "#7950B3", "macro_f1": "#174A7E", "graph_clisi": "#A34577",
+    }
     lines = []
-    for name in ("nmi", "ari", "acc"):
+    for name, label in METRIC_LABELS.items():
         line = performance_axis.plot(
-            epochs, [item[name] for item in history], label=name.upper(), color=colors[name]
+            epochs, [item.get(name, np.nan) for item in history], label=label, color=colors[name]
         )[0]
         lines.append(line)
     loss_line = loss_axis.plot(
@@ -105,7 +112,7 @@ def plot_history(history: list[dict[str, float]], output_path: Path) -> None:
     lines.append(loss_line)
     performance_axis.set(xlabel="Epoch", ylabel="Clustering performance", ylim=(0, 1))
     loss_axis.set_ylabel("Loss")
-    performance_axis.legend(lines, [line.get_label() for line in lines], loc="best")
+    performance_axis.legend(lines, [line.get_label() for line in lines], loc="best", ncol=2, fontsize=8)
     figure.tight_layout()
     figure.savefig(output_path, bbox_inches="tight")
     plt.close(figure)

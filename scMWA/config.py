@@ -70,10 +70,10 @@ def resolve_config_path(value: str | Path) -> Path:
 
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Train scMAF on paired multi-omics or generic multi-view data",
+        description="Train PrototypeFusion on paired RNA/ADT or use the legacy My_model path",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
-    parser.add_argument("-c", "--config", default="config/multiomics/10xmalt.yaml")
+    parser.add_argument("-c", "--config", default="config/multiomics/spector.yaml")
     parser.add_argument(
         "--dataset-type", "--dataset_type", dest="dataset_type", choices=("multi_omics", "multi_view")
     )
@@ -121,7 +121,9 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("-v", "--verbose", action="store_true")
 
     # New Configuration
-    parser.add_argument("--model_select", type = str, help = "Select model to train", default="scMAF")
+    parser.add_argument("--model_select", "--model-select", choices=("PrototypeFusion", "My_model"), default="My_model")
+    parser.add_argument("--prototype-prior", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument("--prototype-matching", action=argparse.BooleanOptionalAction, default=True)
 
 
 
@@ -130,7 +132,7 @@ def _parser() -> argparse.ArgumentParser:
 
 def parse_config(argv: Sequence[str] | None = None) -> argparse.Namespace:
     pre_parser = argparse.ArgumentParser(add_help=False)
-    pre_parser.add_argument("-c", "--config", default="config/multiomics/10xmalt.yaml")
+    pre_parser.add_argument("-c", "--config", default="config/multiomics/spector.yaml")
     preliminary, _ = pre_parser.parse_known_args(argv)
     config_path = resolve_config_path(preliminary.config)
     loaded = yaml.safe_load(config_path.read_text(encoding="utf-8")) or {}
