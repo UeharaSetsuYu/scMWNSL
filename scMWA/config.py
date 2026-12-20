@@ -70,7 +70,7 @@ def resolve_config_path(value: str | Path) -> Path:
 
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Train PrototypeFusion on paired RNA/ADT or use the legacy My_model path",
+        description="Train PrototypeFusion on paired RNA/ADT or RNA/ATAC or use the legacy My_model path",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
     parser.add_argument("-c", "--config", default="config/multiomics/spector.yaml")
@@ -120,8 +120,13 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--dry-run", action="store_true", help="Run one epoch without checkpoints")
     parser.add_argument("-v", "--verbose", action="store_true")
 
-    # New Configuration
     parser.add_argument("--model_select", "--model-select", choices=("PrototypeFusion", "My_model"), default="My_model")
+    parser.add_argument("--atac-min-cells", type=int, default=10)
+    parser.add_argument("--atac-mask-rate", type=float, default=0.20)
+    parser.add_argument("--atac-weight-cap", type=float, default=20.)
+    parser.add_argument("--atac-loss", choices=("wbce", "mse"), default="wbce")
+    parser.add_argument("--atac-graph", choices=("lsi", "pca"), default="lsi")
+    parser.add_argument("--atac-depth-threshold", type=float, default=0.5)
     parser.add_argument("--prototype-prior", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--prototype-matching", action=argparse.BooleanOptionalAction, default=True)
 
@@ -154,6 +159,13 @@ def parse_config(argv: Sequence[str] | None = None) -> argparse.Namespace:
     for name in ("epochs", "batch_size", "print_every", "runs", "num_chunks"):
         if int(getattr(config, name)) <= 0:
             parser.error(f"{name} must be positive")
+    if config.dataset_type == "multi_omics":
+        config.data_type = [str(value).upper() for value in config.data_type]
+    if config.atac_loss not in ("wbce", "mse") or config.atac_graph not in ("lsi", "pca"):
+        parser.error("Use wbce/mse for atac_loss and lsi/pca for atac_graph")
+    if not (0 < config.atac_mask_rate <= 1 and 0 <= config.atac_depth_threshold <= 1
+            and config.atac_weight_cap >= 1 and config.atac_min_cells >= 1):
+        parser.error("Invalid ATAC mask rate, depth threshold, positive weight cap or detection count")
     data_path = Path(config.data_path).expanduser()
     if not data_path.is_absolute():
         working_candidate = Path.cwd() / data_path

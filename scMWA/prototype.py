@@ -1,5 +1,7 @@
-"""Paired-cell prototype transport for RNA and surface-protein measurements."""
+"""Paired-cell prototype transport for RNA and ADT or ATAC measurements."""
 from __future__ import annotations
+
+import logging
 
 import torch
 from torch import nn
@@ -81,21 +83,33 @@ def cycle_loss(maps):
                    + (reverse @ forward).diagonal().clamp_min(1e-8).log().mean())
 
 
-def local_prior(dataset, device, neighbors=20, rna_weight=0.7):
+def local_prior(dataset, device, neighbors=20, rna_weight=0.7, atac_graph=None, depth_threshold=0.5):
     """Fixed, label-free paired neighborhoods. No graph is needed after training."""
     count = len(dataset)
     neighbors = min(neighbors, count - 1)
-    adt = dataset.raw2.to(device).log1p()
-    adt = adt - adt.mean(1, keepdim=True)
+    if atac_graph == "lsi":
+        second = dataset.x2.to(device)
+    else:
+        second = dataset.raw2.to(device).log1p()
+        second = second - second.mean(1, keepdim=True)
     affinity = torch.zeros(count, count, device=device)
     with torch.random.fork_rng(devices=[device] if device.type == "cuda" else []):
         torch.manual_seed(42)
         for values, width, weight in ((dataset.x1.to(device), 60, rna_weight),
-                                      (adt, 30, 1 - rna_weight)):
-            values = values - values.mean(0)
+                                      (second, 30, 1 - rna_weight)):
+            lsi = values is second and atac_graph == "lsi"
+            if not lsi:
+                values = values - values.mean(0)
             rank = min(width + 12, *values.shape)
             _, _, axes = torch.pca_lowrank(values, q=rank, center=False, niter=6)
-            coords = F.normalize(values @ axes[:, :width], dim=1)
+            skip = 0
+            if lsi:
+                depth = dataset.sf2.flatten().to(device)
+                component = values @ axes[:, 0]
+                corr = F.cosine_similarity(component - component.mean(), depth - depth.mean(), dim=0)
+                skip = int(rank > 1 and abs(corr.item()) > depth_threshold)
+                logging.getLogger("scMWA").info("LSI depth r=%.4f, drop first=%s", corr.item(), bool(skip))
+            coords = F.normalize(values @ axes[:, skip:skip + width], dim=1)
             distance = torch.cdist(coords, coords)
             distance.fill_diagonal_(float("inf"))
             nearest, index = distance.topk(neighbors, largest=False)
@@ -123,24 +137,43 @@ def spread(code):
         cov.square().sum() - diag.square().sum()) / code.shape[1]
 
 
-def corrupt(views):
-    masks = [torch.rand_like(view) < rate for view, rate in zip(views, (0.15, 0.05))]
-    return [view.masked_fill(mask, -5.) for view, mask in zip(views, masks)], masks
+def corrupt(views, atac_rate=None):
+    rates = (0.15, 0.05 if atac_rate is None else atac_rate)
+    values = (-5., -5. if atac_rate is None else -1.)
+    masks = [torch.rand_like(view) < rate for view, rate in zip(views, rates)]
+    return [v.masked_fill(m, value) for v, m, value in zip(views, masks, values)], masks
 
 
-def objective(model, views, prior, progress, cycle_weight):
+def masked_peak_loss(logits, target, mask, positive_weight):
+    if positive_weight is None:
+        return ((logits - target).square() * mask).sum() / mask.sum().clamp_min(1)
+    loss = F.binary_cross_entropy_with_logits(logits, target, pos_weight=positive_weight, reduction="none")
+    mass = mask.sum() + (positive_weight - 1) * (target * mask).sum()
+    return (loss * mask).sum() / mass.clamp_min(1)
+
+
+def objective(model, views, prior, progress, cycle_weight, *, atac_target=None,
+              atac_rate=0.2, positive_weight=None, details=False):
     clean, _, _, _, maps = model(views)
-    noisy, masks = corrupt(views)
+    rate = None if atac_target is None else atac_rate
+    noisy, masks = corrupt(views, rate)
     first, parts, _, _, _ = model(noisy, maps)
     reconstructed = model.reconstruct(first, parts)
-    reconstruction = sum(((estimate - target).square() * mask).mean() / rate
-                         for estimate, target, mask, rate in zip(reconstructed, views, masks, (0.15, 0.05))) / 2
+    rna = ((reconstructed[0] - views[0]).square() * masks[0]).mean() / 0.15
+    if atac_target is None:
+        other = ((reconstructed[1] - views[1]).square() * masks[1]).mean() / 0.05
+    else:
+        other = masked_peak_loss(reconstructed[1], atac_target, masks[1], positive_weight)
+    reconstruction = (rna + other) / 2
     local = neighborhood_loss(clean, prior) if prior is not None else clean.new_zeros(())
     cycle = cycle_loss(maps)
     regularizer = clean.new_zeros(())
     if progress > 0:
-        second = model(corrupt(views)[0], maps)[0]
+        second = model(corrupt(views, rate)[0], maps)[0]
         regularizer = F.mse_loss(first, second) + 0.5 * (spread(first) + spread(second))
     loss = ((1 - 0.88 * progress) * local + (0.05 + 0.65 * progress) * reconstruction
             + 0.7 * progress * regularizer + cycle_weight * cycle)
-    return loss, torch.stack([loss, local, reconstruction, regularizer, cycle]).detach()
+    stats = [loss, local, reconstruction, regularizer, cycle]
+    if details:
+        stats.extend([rna, other])
+    return loss, torch.stack(stats).detach()

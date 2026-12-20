@@ -22,8 +22,8 @@ LOGGER = logging.getLogger("scMWA")
 
 
 def build_prototype(config, bundle):
-    if tuple(str(value).upper() for value in (bundle.modality_types or ())) != ("RNA", "ADT"):
-        raise ValueError("PrototypeFusion requires row-paired RNA, ADT inputs in this order")
+    if tuple(str(value).upper() for value in (bundle.modality_types or ())) not in {("RNA", "ADT"), ("RNA", "ATAC")}:
+        raise ValueError("PrototypeFusion requires row-paired RNA + ADT or RNA + ATAC inputs in this order")
     if not getattr(config, "views_are_paired", True) or not 1 < bundle.n_classes < len(bundle.dataset):
         raise ValueError("Require paired views with 1 < K < N")
     return PrototypeFusion(bundle.input_dims, bundle.n_classes,
@@ -57,7 +57,8 @@ def measure(model, views, labels, seed, n_init):
 def export_explanations(model, bundle, views, folder, prediction):
     _, _, assignments, consensus, maps = model(views)
     arrays = {"prediction": prediction}
-    for idx, name in enumerate(("rna", "adt")):
+    for idx, name in enumerate(("rna", bundle.modality_types[1].lower())):
+        value_key = "mean_tfidf" if name == "atac" else "mean_z"
         raw = getattr(bundle.dataset, f"raw{idx+1}").numpy()
         names = bundle.feature_names[idx] if bundle.feature_names else [str(j) for j in range(raw.shape[1])]
         membership = consensus[idx].cpu().numpy()
@@ -69,7 +70,7 @@ def export_explanations(model, bundle, views, folder, prediction):
         mass = membership.sum(0).clip(min=1e-8)
         mean = (membership.T @ values) / mass[:, None]
         detection = (membership.T @ (raw > 0).astype(np.float32)) / mass[:, None]
-        arrays[name + "_mean_z"] = mean
+        arrays[f"{name}_{value_key}"] = mean
         arrays[name + "_detected"] = detection
         rows = []
         for slot, profile in enumerate(mean):
@@ -77,8 +78,8 @@ def export_explanations(model, bundle, views, folder, prediction):
             top = np.argsort(-profile)[:10]
             rows.append(dict(slot=slot, mass=float(mass[slot]), partner=int(links.argmax()),
                              partner_probability=float(links.max()),
-                             markers=[dict(name=str(names[col]),mean_z=float(profile[col]),
-                                           detection=float(detection[slot,col])) for col in top]))
+                             markers=[{"name": str(names[col]), value_key: float(profile[col]),
+                                       "detection": float(detection[slot, col])} for col in top]))
         write_json(folder / f"{name}_profiles.json", rows)
     np.savez_compressed(folder / "prototype_evidence.npz", **arrays)
 
@@ -100,7 +101,20 @@ def _train(model, bundle, config, device, folder, seed, resume):
     optimizer = torch.optim.Adam(model.parameters(), lr=config.lr, amsgrad=True)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=175, eta_min=1e-6)
     use_graph = bool(getattr(config, "prototype_prior", True))
-    prior = local_prior(dataset, device) if use_graph else None
+    modality = bundle.modality_types[1].lower()
+    atac = modality == "atac"
+    options = {}
+    if atac:
+        target = dataset.raw2.to(device)
+        positives = target.sum().clamp_min(1)
+        weight = ((target.numel() - positives) / positives).sqrt().clamp(1, config.atac_weight_cap)
+        options = dict(atac_target=target, atac_rate=config.atac_mask_rate,
+                       positive_weight=weight if config.atac_loss == "wbce" else None)
+        LOGGER.info("ATAC loss=%s pos_weight=%.4f mask=%.3f graph=%s", config.atac_loss,
+                    weight.item() if options["positive_weight"] is not None else 1.,
+                    config.atac_mask_rate, config.atac_graph if use_graph else "off")
+    prior = local_prior(dataset, device, atac_graph=config.atac_graph if atac else None,
+                        depth_threshold=getattr(config, "atac_depth_threshold", .5)) if use_graph else None
     start, history, best = 1, [], -float("inf")
     if resume:
         saved = torch.load(resume, map_location="cpu")
@@ -118,6 +132,7 @@ def _train(model, bundle, config, device, folder, seed, resume):
             raise ValueError("Requested epochs already completed")
     LOGGER.info("PrototypeFusion | N=%d K=%d slots=%d prior=%s steps/epoch=4 | %s",
                 len(dataset), bundle.n_classes, len(model.banks[0]), use_graph, device)
+    fields = ("loss", "prior", "reconstruction", "vicreg", "cycle", "recon_rna", f"recon_{modality}")
     for epoch in range(start, config.epochs + 1):
         progress = (1 - math.cos(math.pi * min(1., max(0., (epoch-45)/95)))) / 2 if use_graph else 1.
         cycle_weight = float(getattr(config, "prototype_cycle", 0.008)) * min(1., epoch/60) if model.matching else 0.
@@ -125,7 +140,7 @@ def _train(model, bundle, config, device, folder, seed, resume):
         lr = optimizer.param_groups[0]["lr"]
         for _ in range(4):
             optimizer.zero_grad(set_to_none=True)
-            loss, components = objective(model, views, prior, progress, cycle_weight)
+            loss, components = objective(model, views, prior, progress, cycle_weight, details=True, **options)
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), config.grad_clip_norm, error_if_nonfinite=True)
             optimizer.step()
@@ -143,11 +158,12 @@ def _train(model, bundle, config, device, folder, seed, resume):
         best = max(stability, best)
         record = dict(epoch=epoch, seed=seed, learning_rate=lr, progress=progress, cycle_weight=cycle_weight,
                       stability_ari=stability, best_stability=best,
-                      **dict(zip(("loss","prior","reconstruction","vicreg","cycle"),values)), **scores)
+                      **dict(zip(fields, values)), **scores)
         history.append(record)
         write_json(folder / "history.json", history)
         LOGGER.info("Epoch %d/%d | loss=%.4f prior=%.4f recon=%.4f vicreg=%.4f cycle=%.4f "
-                    "lr=%.2e stability=%.4f | %s", epoch, config.epochs, *values, lr, stability, format_scores(scores))
+                    "rna=%.4f %s=%.4f lr=%.2e stability=%.4f | %s", epoch, config.epochs, *values[:6],
+                    modality, values[6], lr, stability, format_scores(scores))
         if config.save_model:
             state = dict(epoch=epoch, run_seed=seed, config=vars(config).copy(), metrics=record,
                          history=history, best_stability=best, model_state_dict=average.state_dict(),

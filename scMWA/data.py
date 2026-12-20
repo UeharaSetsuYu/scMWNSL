@@ -209,6 +209,48 @@ def _limit_samples(
     return x1[indices], x2[indices], labels[indices]
 
 
+def _read_atac(ds, indices, limit, min_cells, names):
+    """Two row-block passes avoid densifying the complete peak matrix."""
+    n = len(indices) if indices is not None else len(ds)
+    if min_cells < 1 or (limit is not None and limit < 1):
+        raise ValueError("Peak count and minimum detection must be positive")
+    if not ds.shape[1]:
+        raise ValueError("ATAC has no peak columns")
+    rows = max(1, (32 << 20) // (4 * ds.shape[1]))
+
+    def blocks():
+        for start in range(0, n, rows):
+            sel = slice(start, start + rows) if indices is None else indices[start:start + rows]
+            yield start, ds.astype(np.float32)[sel, :]
+
+    detected = np.zeros(ds.shape[1], dtype=np.int64)
+    depth = np.empty(n, dtype=np.float32)
+    for start, x in blocks():
+        if not np.isfinite(x).all() or x.min() < 0:
+            raise ValueError("ATAC expects nonnegative finite peak counts")
+        detected += np.count_nonzero(x, axis=0)
+        depth[start:start + len(x)] = x.sum(axis=1)
+    keep = np.flatnonzero((detected >= min_cells) & (detected < n))
+    if not len(keep):
+        raise ValueError("No variable peaks meet --atac-min-cells")
+    if limit is not None and len(keep) > limit:
+        freq = detected[keep] / n
+        rank = np.argsort(-freq * (1 - freq), kind="stable")
+        keep = np.sort(keep[rank[:limit]])
+    binary = np.empty((n, len(keep)), dtype=np.float32)
+    for start, x in blocks():
+        binary[start:start + len(x)] = x[:, keep] > 0
+    ids = names[keep] if names is not None and len(names) == ds.shape[1] else keep.astype(str)
+    LOGGER.info("ATAC peaks selected: %d of %d", len(keep), ds.shape[1])
+    return binary, ids, depth
+
+
+def _atac_tfidf(binary):
+    tf = binary / binary.sum(axis=1, keepdims=True)
+    idf = np.log1p(len(binary) / binary.sum(axis=0).clip(min=1))
+    return preprocessing.normalize(tf * idf, norm="l2", axis=1)
+
+
 def load_multiomics(config: Any) -> DataBundle:
     path = Path(config.data_path).expanduser()
     if not path.is_file():
@@ -216,25 +258,39 @@ def load_multiomics(config: Any) -> DataBundle:
     view_keys = _as_pair(getattr(config, "view_keys", ["X1", "X2"]), "view_keys")
     label_key = getattr(config, "label_key", "Y")
 
+    modalities = tuple(str(v).upper() for v in _as_pair(config.data_type, "data_type"))
+    atac = modalities == ("RNA", "ATAC") and getattr(config, "model_select", "") == "PrototypeFusion"
     with h5py.File(path, "r") as handle:
         missing = [key for key in (*view_keys, label_key) if key not in handle]
         if missing:
             raise KeyError(f"Missing HDF5 dataset(s) {missing}; available keys: {list(handle.keys())}")
         labels = np.asarray(handle[label_key]).reshape(-1)
-        names = tuple(handle[key].asstr()[:].reshape(-1) if key in handle and
-                      h5py.check_string_dtype(handle[key].dtype) else None for key in ("Genes", "ADT"))
+        if any(handle[k].ndim != 2 or len(handle[k]) != len(labels) for k in view_keys):
+            raise ValueError("Expected two cell-by-feature matrices aligned to Y")
+        candidates = ("Peaks", "peaks", "ATAC") if atac else ("ADT", "ADTS")
+        second = next((k for k in candidates if k in handle and isinstance(handle[k], h5py.Dataset)
+                       and handle[k].ndim == 1), candidates[0])
+        indices = None
+        names = tuple(handle[key].asstr()[:].reshape(-1) if key in handle and isinstance(handle[key], h5py.Dataset) and
+                      h5py.check_string_dtype(handle[key].dtype) else None for key in ("Genes", second))
         max_samples = getattr(config, "max_samples", None)
         if max_samples is not None and int(max_samples) < len(labels):
             if int(max_samples) <= 0:
                 raise ValueError("max_samples must be positive")
-            rng = np.random.default_rng(int(config.seed))
+            rng = np.random.default_rng(int(getattr(config, "sample_seed", config.seed)))
             indices = np.sort(rng.choice(len(labels), size=int(max_samples), replace=False))
             x1 = handle[view_keys[0]].astype(np.float32)[indices, :]
-            x2 = handle[view_keys[1]].astype(np.float32)[indices, :]
             labels = labels[indices]
         else:
             x1 = handle[view_keys[0]].astype(np.float32)[:]
-            x2 = handle[view_keys[1]].astype(np.float32)[:]
+        if atac:
+            x2, peaks, depth = _read_atac(
+                handle[view_keys[1]], indices, int(getattr(config, "f2", 2000)) if getattr(config, "filter2", True) else None,
+                int(getattr(config, "atac_min_cells", 10)), names[1])
+            names = (names[0], peaks)
+        else:
+            x2 = handle[view_keys[1]].astype(np.float32)[:] if indices is None else (
+                handle[view_keys[1]].astype(np.float32)[indices, :])
 
     if x1.ndim != 2 or x2.ndim != 2:
         raise ValueError(f"Both modalities must be matrices, got {x1.shape} and {x2.shape}")
@@ -248,7 +304,7 @@ def load_multiomics(config: Any) -> DataBundle:
         field = names[idx]
         if field is None or len(field) != matrix.shape[1]:
             field = np.arange(matrix.shape[1]).astype(str)
-        if getattr(config, f"filter{idx+1}", idx == 0):
+        if not (atac and idx == 1) and getattr(config, f"filter{idx+1}", idx == 0):
             selected = select_features_by_dropout(matrix, int(getattr(config, f"f{idx+1}")))
             matrix, field = matrix[:, selected], field[selected]
         features.append((matrix, field))
@@ -259,7 +315,7 @@ def load_multiomics(config: Any) -> DataBundle:
     for matrix, field in features:
         nonempty = matrix.sum(axis=0) > 0
         filtered.append((matrix[:, nonempty], field[nonempty]))
-    (x1, genes), (x2, proteins) = filtered
+    (x1, genes), (x2, second_features) = filtered
     del features, filtered, matrix
     common_cells = (x1.sum(axis=1) > 0) & (x2.sum(axis=1) > 0)
     x1, x2, labels = x1[common_cells], x2[common_cells], labels[common_cells]
@@ -268,8 +324,11 @@ def load_multiomics(config: Any) -> DataBundle:
 
     labels = _encode_labels(labels)
     normalized1, raw1, sf1 = _normalize_counts(x1)
-    normalized2, raw2, sf2 = _normalize_counts(x2)
-    data_types = tuple(str(value).upper() for value in _as_pair(config.data_type, "data_type"))
+    if atac:
+        normalized2, raw2, sf2 = _atac_tfidf(x2), x2, depth[common_cells, None]
+        LOGGER.info("ATAC paired QC: retained %d/%d cells", len(labels), len(common_cells))
+    else:
+        normalized2, raw2, sf2 = _normalize_counts(x2)
     dataset = MultiOmicsDataset(normalized1, raw1, sf1, normalized2, raw2, sf2, labels)
     LOGGER.info(
         "Prepared %d cells, input dimensions %s, %d classes",
@@ -282,8 +341,8 @@ def load_multiomics(config: Any) -> DataBundle:
         input_dims=(normalized1.shape[1], normalized2.shape[1]),
         n_classes=len(np.unique(labels)),
         labels=labels,
-        feature_names=(genes, proteins),
-        modality_types=data_types,
+        feature_names=(genes, second_features),
+        modality_types=modalities,
     )
 
 

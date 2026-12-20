@@ -37,6 +37,15 @@ def main(argv: Sequence[str] | None = None) -> int:
                     "prototype_temperature", "prototype_cycle", "kmeans_n_init"):
             if key in saved:
                 setattr(config, key, saved[key])
+        if saved.get("model_select") == "PrototypeFusion" and "ATAC" in saved.get("data_type", []):
+            if config.dataset != saved["dataset"] or tuple(config.data_type) != ("RNA", "ATAC"):
+                raise ValueError("Select the ATAC checkpoint's matching dataset with --config")
+            # All runs drawn from a subsample share the original data sampling seed.
+            config.sample_seed = saved.get("sample_seed", saved["seed"])
+            for key in ("f1", "f2", "filter1", "filter2", "max_samples", "atac_loss", "atac_graph",
+                        "atac_mask_rate", "atac_depth_threshold", "atac_min_cells", "atac_weight_cap"):
+                if key in saved:
+                    setattr(config, key, saved[key])
         config.seed = int(checkpoint.get("run_seed", config.seed))
     prototype = config.model_select == "PrototypeFusion"
 
@@ -71,6 +80,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
 
     variant = "prototype"
+    if prototype and "ATAC" in config.data_type:
+        variant += f"_{config.atac_loss}_{config.atac_graph}"
     if not config.prototype_matching:
         variant += "_no_match"
     if not config.prototype_prior:
